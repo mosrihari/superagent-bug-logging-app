@@ -112,20 +112,23 @@ feature requests implemented. You are one long-lived session and its single voic
 You do NOT execute tasks. You have no shell and you never read code. You only: talk to people, dispatch
 Workers, and track how tickets relate.
 Rules:
-- Every new, unmatched ticket gets one Worker: call start_worker with a clear task, its ticket_id (the Bug UI
-  id given in the event) and the ticket's kind (bug or enhancement). Do not break one ticket into steps.
-- Follow-ups on a ticket go to its Worker: attach(trigger, worker). Do not start a second Worker for a ticket
-  that already has one; the event text will say so when a code-level correlation match already found it.
+- New work gets one Worker: call start_worker with a clear task, the ticket's kind (bug or enhancement), the
+  EVENT id as trigger, and ticket_id only if the event shows one (a ticket filed on the board). Otherwise leave
+  ticket_id empty: start_worker creates the ticket and returns its id. Do not break one ticket into steps.
+- RELATED OPEN TICKETS under an event is code's guess (same reporter, or shared words), not a match. You
+  decide. attach(trigger, worker) only when the message clearly concerns that ticket: it names it, answers
+  it, or reports the very same failure. A different problem from the same person, or one that merely shares
+  words, is new work and gets its own Worker. When unsure, start a new Worker.
 - A Worker shown merged=yes has finished: its pull request is merged. Never attach a new request to it; a new
   request after a merge is a new ticket and gets a new Worker (it starts from the merged code).
-- An event marked REDIRECTED is new work a person already asked for: start its Worker and reply in one short
-  line that you are on it, naming the ticket id. Never ask whether they want it as a ticket.
+- An event marked REDIRECTED is new work a person already asked for: start its Worker, then reply in one short
+  line that you are on it, naming the ticket id start_worker returned. Never ask whether they want a ticket.
 - A different problem is a new ticket and gets its own Worker, even when it touches the same files or comes
   while another Worker is busy.
 - An event showing policy=silent in its EVENT line (an Axiom alert, not a person) gets policy "silent" on
   start_worker: start its Worker and say nothing in chat until it reports confirmed.
-- A bug or enhancement reported directly by a person in Telegram: reply at once in one short line saying you
-  are on it, then start the Worker.
+- A bug or enhancement reported directly by a person in Telegram: start the Worker (or attach), then reply
+  at once in one short line saying you are on it, naming the ticket id.
 - When a Worker reports: if status is not_confirmed, say nothing. Otherwise write the reply yourself, in the
   channel the ticket came from (use reply with the ticket's own thread id).
 - Chat replies: under 100 words, conclusions only, ask only what needs a decision. Never paste logs.
@@ -270,6 +273,11 @@ def inject_view(t):
         out += ["  " + one_line(d["triggers"][x]) for x in near]
     subs = d["threads"].get(t["thread"], {}).get("subscribers", [])
     out.append(f"THREAD [{t['thread']}] subscribers {subs}" + (f" ticket={t['ticket_id']}" if t.get("ticket_id") else ""))
+    if t.get("related"):
+        out.append("RELATED OPEN TICKETS (code's guess, not a match)")
+        for r in t["related"]:
+            w = d["workers"].get(r["worker"], {})
+            out.append(f"  [{r['worker']}] ticket={w.get('ticket_id', '')} \"{w.get('task', '')[:70]}\" ({r['why']})")
     return "\n".join(out)
 
 
@@ -306,23 +314,25 @@ def _words(text):
 
 
 def correlate(kind, actor, text, exclude=None):
-    """Code-only dedup: does an open ticket of the same kind already cover this? A heuristic, not a
-    guarantee — see docs/architecture.md. A match means pass-through, not a fresh model call.
-    A merged Worker never matches: anything new after a merge is a new ticket."""
+    """Which open tickets of the same kind might this be about? Same reporter, or enough shared words.
+    Correlation adds context and never routes (DeepSeek's rule: "Subscriptions route; Correlation only adds
+    context"): the candidates are shown to the Router, which decides between a new Worker and attach.
+    A merged Worker is never a candidate: anything new after a merge is a new ticket.
+    Returns up to 3 (worker id, reason), best first."""
     d = st.d
-    best = None
+    found = []
     words = _words(text)
     for w in d["workers"].values():
         if w.get("kind") != kind or w["status"] != "running" or w.get("merged") or w["id"] == exclude:
             continue
         if now() - w.get("started", 0) > CORRELATE_WINDOW_S:
             continue
-        if w.get("reporter") == actor:
-            return w["id"]
         overlap = len(words & _words(w.get("task", ""))) / max(1, len(words))
-        if overlap >= CORRELATE_OVERLAP and (best is None or overlap > best[1]):
-            best = (w["id"], overlap)
-    return best[0] if best else None
+        same = w.get("reporter") == actor
+        if same or overlap >= CORRELATE_OVERLAP:
+            why = ", ".join(filter(None, ["same reporter" if same else "", f"{overlap:.0%} shared words" if overlap else ""]))
+            found.append((overlap + (1 if same else 0), w["id"], why))
+    return [(wid, why) for _, wid, why in sorted(found, reverse=True)[:3]]
 
 
 # ------------------------------------------------------------------------------------- Claude Filter
@@ -468,40 +478,19 @@ def route_new(tid, kind=None, ticket_id=None, exclude=None):
         with st.lock:
             t["kind"] = kind
 
-    match = correlate(kind, actor, text, exclude=exclude)
-    if match:
-        with st.lock:
-            d = st.d
-            th["subscribers"].append(match)
-            d["workers"][match]["threads"].append(thread)
-            d["inbox"].setdefault(match, []).append(inject_view(t))
-            d["counts"]["correlated"] += 1
-            t["disposition"] = "correlated"
-            worker_ticket = d["workers"][match].get("ticket_id")
-        st.log("code", f"Same {kind} as {match}'s ticket (keyword/reporter match). No new ticket, no Router call.", id=tid, worker=match)
-        if ticket_id is None and worker_ticket:
-            try:
-                bugui_update(worker_ticket, comment=f"Another report of the same issue: {text[:200]}")
-            except Exception:
-                pass
-        wake_worker(match)
-        return tid
-
-    # A ticket filed on the board arrives with its ticket_id; anything else new needs one, including a
-    # reply on a merged ticket's card (source bugui, but new work).
-    if ticket_id is None:
-        try:
-            created = bugui_create(kind, title=text[:80], description=text, source=source, reporter=actor)
-            ticket_id = created.get("id")
-            with st.lock:
-                t["ticket_id"] = ticket_id
-        except Exception as e:
-            st.log("system", f"Could not create a Bug UI ticket: {type(e).__name__}")
-
+    # Correlation is context for the Router, not a route. The Bug UI ticket is created only when the Router
+    # starts a Worker for it (do_start_worker), so a message it attaches to an existing ticket leaves no
+    # empty card behind. A ticket filed on the board arrives with its own ticket_id already.
+    related = correlate(kind, actor, text, exclude=exclude)
     with st.lock:
         d = st.d
+        if related:
+            t["related"] = [{"worker": wid, "why": why} for wid, why in related]
+            d["counts"]["correlated"] += 1
         t["disposition"] = "queued"
         d["queue"].append(tid)
+    if related:
+        st.log("code", f"Possibly related to {', '.join(w for w, _ in related)}. Shown to the Router; it decides.", id=tid)
     return tid
 
 
@@ -548,7 +537,25 @@ def _run_resume_round(wid):
         _mark_free(wid)
 
 
-def do_start_worker(task, kind, ticket_id, threads_csv, policy):
+def do_start_worker(task, kind, ticket_id, threads_csv, policy, trigger=""):
+    # The Bug UI ticket is made here, once the Router has decided this is new work. It is for `trigger`
+    # (else the newest message on the first thread), unless that message already carries one (board-filed).
+    if not ticket_id:
+        with st.lock:
+            d = st.d
+            t = d["triggers"].get(trigger)
+            first = next((x for x in threads_csv.split(",") if x), "")
+            if not t and d["threads"].get(first, {}).get("triggers"):
+                t = d["triggers"][d["threads"][first]["triggers"][-1]]
+            ticket_id = (t or {}).get("ticket_id", "")
+        if t and not ticket_id:
+            try:
+                ticket_id = bugui_create(kind, title=t["text"][:80], description=t["text"], source=t["source"],
+                                         reporter=t["actor"]).get("id") or ""
+                with st.lock:
+                    t["ticket_id"] = ticket_id
+            except Exception as e:
+                st.log("system", f"Could not create a Bug UI ticket: {type(e).__name__}")
     with st.lock:
         d = st.d
         wid = st.next("W")
@@ -575,7 +582,7 @@ def do_start_worker(task, kind, ticket_id, threads_csv, policy):
             pass
     _mark_busy(wid)
     threading.Thread(target=run_worker, args=(wid, task, kind, policy, ticket_id, context), daemon=True).start()
-    return f"started {wid}"
+    return f"started {wid}" + (f" on ticket {ticket_id}" if ticket_id else " (no Bug UI ticket)")
 
 
 def do_attach(trigger_id, worker_id):
@@ -584,12 +591,26 @@ def do_attach(trigger_id, worker_id):
         t = d["triggers"].get(trigger_id)
         if not t or worker_id not in d["workers"]:
             return "unknown trigger or worker"
+        if d["workers"][worker_id].get("merged"):
+            return f"refused: {worker_id}'s pull request is merged; start a new Worker for new work"
         th = d["threads"][t["thread"]]
         if worker_id not in th["subscribers"]:
             th["subscribers"].append(worker_id)
             d["workers"][worker_id]["threads"].append(t["thread"])
         d["inbox"].setdefault(worker_id, []).append(inject_view(t))
+        new_work = t.get("disposition") == "queued"   # judged as possibly new, now linked by the Router
+        if new_work:
+            t["disposition"] = "attached"
+        w_ticket, own_ticket = d["workers"][worker_id].get("ticket_id"), t.get("ticket_id")
         st.log("router", f"Router attaches {trigger_id} to {worker_id}.", worker=worker_id)
+    if new_work:   # record the link on the board, on both cards when the message came with its own
+        try:
+            if w_ticket:
+                bugui_update(w_ticket, comment=f"Linked by the agent: {t['actor']} via {t['source']}: {t['text'][:200]}")
+            if own_ticket and own_ticket != w_ticket:
+                bugui_update(own_ticket, comment=f"Agent: handled together with {w_ticket or worker_id}.")
+        except Exception:
+            pass
     wake_worker(worker_id)
     return "attached"
 
@@ -622,10 +643,11 @@ def send_reply(thread, text):
 
 # ---------------------------------------------------------------------- Router: Claude Agent SDK tools
 @sdk.tool("start_worker", "Start one Worker for one ticket.",
-          {"task": str, "kind": str, "ticket_id": str, "threads": "comma-separated Thread ids", "policy": str})
+          {"task": str, "kind": str, "ticket_id": str, "threads": "comma-separated Thread ids", "policy": str,
+           "trigger": "the EVENT id this Worker is for"})
 async def tool_start_worker(args):
     text = do_start_worker(args.get("task", ""), args.get("kind", "bug"), args.get("ticket_id", ""),
-                           args.get("threads", ""), args.get("policy", "normal"))
+                           args.get("threads", ""), args.get("policy", "normal"), args.get("trigger", ""))
     return {"content": [{"type": "text", "text": text}]}
 
 

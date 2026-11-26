@@ -40,9 +40,9 @@ print("2 ok: merge marks W3 merged, detaches tg chat, merge notice still deliver
 # 3. New request in chat after merge -> new ticket ENH-2 queued for the Router, not W3
 woken.clear()
 tid = b.intake("telegram", "tg:1", "Srihari", "Can you add one more endpoint saying hello apekshitha", ext="c")
-assert woken == [] and d["queue"] == [tid] and d["triggers"][tid]["ticket_id"] == "ENH-2", (woken, d["queue"])
-assert calls[-1][0] == "create"
-print("3 ok: post-merge request becomes ENH-2 and goes to the Router (correlate skipped merged W3)")
+assert woken == [] and d["queue"] == [tid] and "related" not in d["triggers"][tid], (woken, d["queue"])
+assert not any(c[0] == "create" for c in calls), calls   # the ticket waits for the Router's start_worker
+print("3 ok: post-merge request goes to the Router as new work (merged W3 is not even a related hint)")
 
 # 4. Race: request reached W3 in the same batch as the merge -> W3 redirects it
 d["queue"].clear(); calls.clear()
@@ -60,7 +60,7 @@ print("router view:", b.router_view().splitlines()[1])
 b.run_worker = lambda *a, **k: None
 b._mark_busy = lambda w: None
 calls.clear(); d["queue"].clear()
-w4 = b.do_start_worker("Goodbye page", "enhancement", "ENH-3", "tg:1", "normal").split()[-1]
+w4 = b.do_start_worker("Goodbye page", "enhancement", "ENH-3", "tg:1", "normal").split()[1]
 assert "bugui:ENH-3" in d["workers"][w4]["threads"], d["workers"][w4]["threads"]
 b.brain_call("pr", wid=w4, number=7, url="https://github.com/x/y/pull/7")
 woken.clear(); calls.clear()
@@ -71,7 +71,7 @@ b.intake("github", "gh:7", "a teammate", "pull request #7 merged", ext="m7")
 assert "bugui:ENH-3" not in d["workers"][w4]["threads"] and "tg:1" not in d["workers"][w4]["threads"]
 woken.clear(); calls.clear()
 t6 = b.intake("bugui", "bugui:ENH-3", "Srihari", "now add a contact page")
-assert woken == [] and d["queue"] == [t6] and calls[-1][0] == "create", (woken, d["queue"], calls)
+assert woken == [] and d["queue"] == [t6] and not any(c[0] == "create" for c in calls), (woken, d["queue"], calls)
 print("5b ok: card reply after merge becomes a new ticket")
 calls.clear(); b.send_reply("bugui:ENH-3", "On it: ENH-2.")
 assert calls == [("update", "ENH-3", {"comment": "Agent: On it: ENH-2."})], calls
@@ -117,4 +117,31 @@ finally:
 fails_logged = [e["text"] for e in d["log"] if "Router model call failed" in e["text"]]
 assert len(fails_logged) == 3 and "Gave up" in fails_logged[-1] and d["queue"] == [], (fails_logged, d["queue"])
 print("8 ok: a failed Router call retries its batch, then gives up after 3 tries")
+
+# 9. Correlation adds context, never routes. Priya's login bug has W8 running; her NEW, different bug on a
+#    new thread must reach the Router (not W8), with W8 shown as a possibly-related ticket.
+b.classify = lambda s, a, t: {"kind": "bug", "reason": "stub"}
+d["queue"].clear(); calls.clear()
+w8 = b.do_start_worker("Fix login failing after an idle session (401)", "bug", "BUG-9", "tg:77", "normal").split()[1]
+assert w8.startswith("W") and d["workers"][w8]["reporter"] == "", w8
+d["workers"][w8]["reporter"] = "Priya"
+woken.clear()
+t9 = b.intake("bugui", "bugui:BUG-10", "Priya", "the dark mode button is invisible", ext="dm")
+assert woken == [] and d["queue"] == [t9] and w8 not in d["threads"]["bugui:BUG-10"]["subscribers"], (woken, d["queue"])
+view = b.inject_view(d["triggers"][t9])
+assert "RELATED OPEN TICKETS" in view and f"[{w8}]" in view and "same reporter" in view, view
+t10 = b.intake("telegram", "tg:88", "Arjun", "login fails after idle session with 401 again", ext="lg")
+assert d["queue"] == [t9, t10] and "shared words" in b.inject_view(d["triggers"][t10])
+print("9 ok: same reporter / shared words only add a RELATED hint; both messages go to the Router")
+
+# 10. The Router decides. New work: start_worker creates the board ticket for that trigger.
+calls.clear()
+out = b.do_start_worker("Make the dark mode button visible", "bug", "", "bugui:BUG-10", "normal", trigger=t9)
+assert out.endswith("on ticket ENH-2") and calls[0][0] == "create" and d["triggers"][t9]["ticket_id"] == "ENH-2", (out, calls)
+#     Same failure: attach links it to W8 and records it on W8's card, with no new ticket.
+calls.clear(); woken.clear()
+assert b.do_attach(t10, w8) == "attached" and woken == [w8] and d["triggers"][t10]["disposition"] == "attached"
+assert calls == [("update", "BUG-9", {"comment": "Linked by the agent: Arjun via telegram: login fails after idle session with 401 again"})], calls
+assert d["workers"][w4]["merged"] and "refused" in b.do_attach(t10, w4)   # w4's PR merged in 5b
+print("10 ok: start_worker makes the ticket; attach links a same-failure report and refuses a merged Worker")
 print("all routing checks passed")

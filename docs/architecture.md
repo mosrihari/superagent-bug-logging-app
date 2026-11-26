@@ -47,9 +47,24 @@ The `/webhooks/axiom` endpoint and its Filter/Router policy text still exist in 
 
 The Bug UI is the single system of record. Whichever Source first reports an issue, it gets **one** ticket there with `type: bug | enhancement`, `status`, and a `source` field. The brain's own internal Ticket keeps the Bug UI ticket id as Source-owned metadata (same principle as `dsh-superagent-prototype`'s rule: *"a Source keeps nothing on a Ticket beyond what it needs; what it keeps about a Trigger is in its meta"*) — the brain's core logic never needs to know a ticket's Bug UI id to make its own decisions.
 
-## Correlation, before the Router ever gets involved
+## Correlation adds context; it never routes
 
-Before creating a second ticket for the same problem, `intake()` runs a cheap, code-only correlation check against currently open tickets of the same type: same reporter, or enough keyword overlap, within a time window. A match means **pass-through** (fan-out to the existing Ticket's Worker, exactly like a GitHub PR comment) — no Eval, no new Worker, no model call. This is deliberately a heuristic, not a guarantee: see the conversation's discussion of what happens when a user's complaint and an Axiom alert *don't* actually match — the Worker, not the correlation heuristic, is responsible for deciding plausibility and reporting honestly instead of guessing.
+DeepSeek's rule, followed here: *"Subscriptions route; Correlation only adds context."* Only a thread's
+subscribers get a message without a Router decision. A message on a thread nobody follows goes through
+`route_new()`: the Filter classifies it, then `correlate()` looks for running tickets of the same kind
+(same reporter, or ≥35% shared words, within 48 hours; never a merged Worker). Those are **hints**: they appear
+under the event as `RELATED OPEN TICKETS (code's guess, not a match)`, and the message always reaches the Router.
+
+The Router decides. It calls `attach(trigger, worker)` only when the message clearly concerns that ticket
+(names it, answers it, or reports the very same failure); `attach` then records the link on the worker's card.
+Anything else, including a different problem from the same person, gets `start_worker`. The Bug UI ticket is
+created there, by `start_worker`, not when the message arrives, so an attached message leaves no empty card.
+`attach` refuses a Worker whose PR is merged.
+
+Example: Priya's login bug has W2 running. She then files "the dark mode button is invisible". The old code
+matched it to W2 by reporter alone and sent it to the login Worker; now the Router sees W2 as a related hint,
+judges it a different problem, and starts a new Worker on a new ticket. This costs one Router call per new
+message that the old shortcut skipped.
 
 ## Policy, per Source
 
@@ -74,7 +89,7 @@ ticket's card in the Bug UI (thread `bugui:<id>`; every Worker follows its own c
   chat threads (`tg:` and `bugui:`) but leaves it on its own PR thread. A Telegram chat is one thread for every
   request in it, so without this the chat's next request would go straight to a finished Worker; that is
   the bug this section exists because of. The next request has no subscriber, so it goes through
-  `route_new()`: classify, correlate (a merged Worker never matches), new ticket, Router, new Worker. The
+  `route_new()`: classify, related-ticket hints (a merged Worker is never one), Router, new ticket and Worker. The
   new Worker clones fresh from `main`, so it already has the merged code.
 - **The race**: a request can reach the old Worker in the same batch as its merge notice. The Worker's
   `redirect(trigger, kind, reason)` tool covers that: it detaches the Worker from that chat and sends the
@@ -91,5 +106,5 @@ Same spirit as both repos it's built from: this is a working skeleton to run and
 
 - State is one JSON file on disk, guarded by a lock — fine for one process, not for scaling the brain horizontally. Swap for Modal's `Dict`, Redis, or Postgres before that matters.
 - The Bug UI's local dev storage is SQLite, which **does not survive Vercel's serverless filesystem** — swap `bug-ui/lib/db.ts` for a real hosted Postgres (Neon, Vercel Postgres) before deploying it there. This is called out again in `bug-ui/README` section.
-- Correlation is keyword-overlap, not embeddings or a real search index.
+- Related-ticket hints use keyword overlap, not embeddings or a real search index.
 - There's no auto-merge path; add one deliberately (tiny diff, passing CI, explicit opt-in) if you want it.
