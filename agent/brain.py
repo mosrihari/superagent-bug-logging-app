@@ -605,7 +605,14 @@ def send_reply(thread, text):
         if thread.startswith("tg:") and TELEGRAM_TOKEN:
             telegram("sendMessage", chat_id=thread.split(":", 1)[1], text=text)
         elif thread.startswith("gh:") and AGENT_GH_TOKEN:
-            gh("POST", f"/repos/{AGENT_REPO}/issues/{thread[3:]}/comments", {"body": text})
+            # AGENT_GH_TOKEN may belong to a person on GH_TEAM, so the poller would read this comment
+            # back as that person's follow-up and wake finished Workers. Mark its id seen before the
+            # poller can intake it: holding st.lock across the POST makes intake() wait until it is marked.
+            with st.lock:
+                c = gh("POST", f"/repos/{AGENT_REPO}/issues/{thread[3:]}/comments", {"body": text})
+                if c.get("id"):
+                    d["seen"][f"c{c['id']}"] = 1
+                    st.save()
         elif thread.startswith("bugui:"):
             bugui_update(thread.split(":", 1)[1], comment=f"Agent: {text}")
     except Exception as e:
@@ -656,6 +663,8 @@ async def router_loop_async():
         mcp_servers={"router": sdk.create_sdk_mcp_server(
             "router", tools=[tool_start_worker, tool_reply, tool_attach, tool_message_worker, tool_read])},
         allowed_tools=ROUTER_ALLOWED, max_turns=6, max_budget_usd=SPEND_CAP)
+    fails = {}   # queue item -> failed Router calls it was part of; a batch is retried, not lost
+    capped = False
     async with sdk.ClaudeSDKClient(options=options) as client:
         while True:
             await asyncio.sleep(0.5)
@@ -665,7 +674,13 @@ async def router_loop_async():
             if not batch:
                 continue
             if st.over_budget():
-                st.log("system", f"Spend cap (${SPEND_CAP}) reached. The Router will not call the model.")
+                with st.lock:
+                    st.d["queue"][:0] = batch   # keep it queued; it runs if the cap is raised and the brain restarted
+                    st.save()
+                if not capped:
+                    st.log("system", f"Spend cap (${SPEND_CAP}) reached. The Router will not call the model; events stay queued.")
+                    capped = True
+                await asyncio.sleep(60)
                 continue
             events = [x if x.startswith("REPORT") else inject_view(st.d["triggers"][x]) for x in batch]
             prompt = router_view() + "\n\nNEW\n" + "\n\n".join(events)
@@ -677,8 +692,22 @@ async def router_loop_async():
                         with st.lock:
                             st.d["counts"]["router_calls"] += 1
                             st.save()
+                for x in batch:
+                    fails.pop(x, None)
             except Exception as e:
-                st.log("system", f"A Router model call failed: {type(e).__name__}. It will retry on the next event.")
+                retry = [x for x in batch if fails.get(x, 0) < 2]
+                for x in batch:
+                    fails[x] = fails.get(x, 0) + 1
+                gave_up = [x[:40] for x in batch if x not in retry]
+                for x in batch:
+                    if x not in retry:
+                        fails.pop(x, None)
+                with st.lock:
+                    st.d["queue"][:0] = retry   # back at the front, ahead of anything newer
+                    st.save()
+                st.log("system", f"A Router model call failed: {type(e).__name__}. Retrying {len(retry)} queued item(s)."
+                       + (f" Gave up after 3 tries on: {gave_up}" if gave_up else ""))
+                await asyncio.sleep(5)
 
 
 def router_loop():
@@ -1056,6 +1085,87 @@ def events(after: int = -1, x_admin: str = Header("")):
     auth(x_admin, ADMIN_SECRET)
     d = st.d
     return {"log": d["log"][after + 1:], "counts": d["counts"], "workers": list(d["workers"].values())}
+
+
+# ------------------------------------------------------------------------- memory view (Bug UI page)
+# The Router's conversation lives in the Agent SDK session, not in state.json. The SDK (Claude Code) writes
+# each session to ~/.claude/projects/<cwd with non-alphanumerics as "-">/<session id>.jsonl, and every
+# model turn there carries the real token usage — so the conversation's size per call is read from those
+# files, not estimated. Router sessions are the ones whose prompts start with router_view()'s header;
+# the other transcripts in that folder are Filter calls.
+CONTEXT_WINDOW = int(os.environ.get("ROUTER_CONTEXT_WINDOW", "200000"))
+_transcript_cache = {}
+
+
+def _transcript_dir():
+    base = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
+    return base / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(Path.cwd()))
+
+
+def _router_session(path):
+    """One transcript → its router calls [{t, tokens}] and compaction count, or None if it is not the Router's."""
+    mtime = path.stat().st_mtime
+    hit = _transcript_cache.get(path)
+    if hit and hit[0] == mtime:
+        return hit[1]
+    calls, seen_ids, compactions, is_router = [], set(), 0, False
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            if m.get("type") == "system" and m.get("subtype") == "compact_boundary":
+                compactions += 1
+            msg = m.get("message") if isinstance(m.get("message"), dict) else {}
+            if m.get("type") == "user" and "OPEN AND PAST WORKERS" in json.dumps(msg.get("content", ""))[:400]:
+                is_router = True
+            u = msg.get("usage")
+            # One model turn is written as one line per content block, all with the same message id.
+            if m.get("type") == "assistant" and u and msg.get("id") not in seen_ids:
+                seen_ids.add(msg.get("id"))
+                calls.append({"t": m.get("timestamp", ""), "tokens": u.get("input_tokens", 0)
+                              + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)})
+    out = {"id": path.stem, "calls": calls, "compactions": compactions} if is_router and calls else None
+    _transcript_cache[path] = (mtime, out)
+    return out
+
+
+def memory_view():
+    d = st.d
+    folder = _transcript_dir()
+    sessions = [s for p in (folder.glob("*.jsonl") if folder.exists() else []) if (s := _router_session(p))]
+    sessions.sort(key=lambda s: s["calls"][0]["t"])
+    # Durable memory over time: when each trigger, thread and worker first appeared.
+    thread_t = {}
+    for th in d["threads"].values():
+        ts = [d["triggers"][x]["t"] for x in th["triggers"] if x in d["triggers"]]
+        ts += [d["workers"][w].get("started", 0) for w in th["subscribers"] if w in d["workers"]]
+        # A ticket card's thread whose Worker has since left it (merged) still dates from that Worker's start.
+        ts += [w.get("started", 0) for w in d["workers"].values()
+               if th["id"].startswith("bugui:") and w.get("ticket_id") == th["id"][6:] and w.get("started")]
+        if ts:
+            thread_t[th["id"]] = min(ts)
+    return {
+        "now": now(), "window": CONTEXT_WINDOW, "sessions": sessions,
+        "state": {"bytes": STATE_PATH.stat().st_size if STATE_PATH.exists() else 0,
+                  "triggers": len(d["triggers"]), "threads": len(d["threads"]), "workers": len(d["workers"]),
+                  "spill": len(d["spill"]), "log": len(d["log"]), "restarts": d["counts"].get("restarts", 0),
+                  "queued": len(d["queue"]), "inbox": sum(len(v) for v in d["inbox"].values())},
+        "growth": {"triggers": sorted(t["t"] for t in d["triggers"].values()),
+                   "threads": sorted(thread_t.values()),
+                   "workers": sorted(w.get("started", 0) for w in d["workers"].values() if w.get("started"))},
+        "threads": [{"id": th["id"], "subscribers": th["subscribers"], "triggers": len(th["triggers"])}
+                    for th in d["threads"].values()],
+        "workers": [{"id": w["id"], "task": w.get("task", "")[:90], "status": w["status"], "ticket": w.get("ticket_id") or "",
+                     "merged": bool(w.get("merged")), "threads": w["threads"]} for w in d["workers"].values()],
+    }
+
+
+@app.get("/memory")
+def memory(x_bugui_token: str = Header("")):
+    auth(x_bugui_token, BUG_UI_TOKEN)
+    return memory_view()
 
 
 @app.get("/health")

@@ -8,7 +8,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <body>
         <header className="topbar">
           <a href="/" className="brand">Bug &amp; Enhancement Board</a>
-          <a href="/new" className="new-btn">+ New ticket</a>
+          <nav className="topnav">
+            <a href="/memory" className="nav-link">Router memory</a>
+            <a href="/new" className="new-btn">+ New ticket</a>
+          </nav>
         </header>
         <main>{children}</main>
       </body>

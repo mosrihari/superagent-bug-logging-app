@@ -80,4 +80,41 @@ d["queue"].clear()
 b.intake("github", "gh:99", "a teammate", "pull request #99 merged", ext="m99")
 assert d["queue"] == [] and d["triggers"][max(d["triggers"], key=lambda x: int(x[1:]))]["disposition"] == "dropped"
 print("6 ok: merge of a PR no Worker owns is dropped, no model call")
+
+# 7. Echo: the Router's own GitHub reply, posted with a GH_TEAM person's token, must not come back as
+#    that person's follow-up (it used to resume finished Workers W5/W6 on PR #4).
+b.AGENT_GH_TOKEN, b.AGENT_REPO = "stub", "x/y"
+b.gh = lambda method, path, body=None: {"id": 555} if method == "POST" else {}
+woken.clear(); n_before = len(d["triggers"])
+b.send_reply("gh:7", "On it: ENH-4.")
+assert b.intake("github", "gh:7", "mosrihari", "On it: ENH-4.", ext="c555") is None
+assert len(d["triggers"]) == n_before and woken == [], (woken,)
+assert b.intake("github", "gh:7", "mosrihari", "a real comment", ext="c556") is not None
+b.AGENT_GH_TOKEN = ""
+print("7 ok: the Router's own PR comment is skipped; a person's real comment still gets in")
+
+# 8. A failed Router call puts its batch back on the queue instead of losing it (3 tries, then gives up)
+import asyncio
+class FailClient:
+    def __init__(self, options): pass
+    async def __aenter__(self): return self
+    async def __aexit__(self, *a): pass
+    async def query(self, prompt): raise RuntimeError("model down")
+class Stop(Exception): pass
+sleeps = []
+async def fake_sleep(s):
+    sleeps.append(s)
+    if len(sleeps) > 12: raise Stop
+real_sleep, real_client = asyncio.sleep, b.sdk.ClaudeSDKClient
+b.asyncio.sleep, b.sdk.ClaudeSDKClient = fake_sleep, FailClient
+d["queue"][:] = ["REPORT from W9: test"]
+try:
+    asyncio.run(b.router_loop_async())
+except Stop:
+    pass
+finally:
+    b.asyncio.sleep, b.sdk.ClaudeSDKClient = real_sleep, real_client
+fails_logged = [e["text"] for e in d["log"] if "Router model call failed" in e["text"]]
+assert len(fails_logged) == 3 and "Gave up" in fails_logged[-1] and d["queue"] == [], (fails_logged, d["queue"])
+print("8 ok: a failed Router call retries its batch, then gives up after 3 tries")
 print("all routing checks passed")
