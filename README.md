@@ -11,6 +11,23 @@ Built from the same design as [`build-a-super-agent`](https://github.com/Vizuara
 retargeted at a concrete, useful job instead of a webinar demo. Read **[docs/architecture.md](docs/architecture.md)**
 first — it explains every decision below.
 
+I built this after DeepSeek released its Super Agent design, using what I learned in Vizuara's workshop on it.
+
+## Demo
+
+**▶ [Watch the demo video](https://drive.google.com/file/d/1DFL9woJssSl6pv2i9_uHG2J1vTg15veZ/view?usp=sharing)** (about 8 minutes, on Google Drive): one request in Telegram
+starts a worker; follow-ups from the board and from a GitHub review reach the same worker and the same pull
+request without a Router call; a second ticket runs in parallel; small talk is filtered out; a merge frees the
+chat for the next request. The right-hand panel is the app's **Live memory** page (`/live`).
+
+The same story, as an animation:
+
+![One conversation through the Super Agent: a new request starts a worker, a follow-up goes straight to the same worker, a merge frees the chat, and noise is stopped before the Router](docs/media/agent-story.gif)
+
+How it fits together, and what each part remembers:
+
+![Architecture: Telegram, the bug board and GitHub feed Intake; messages with an owner go straight to their worker; new conversations go through the Filter to the Router, which starts or joins workers; three kinds of memory](docs/media/architecture.png)
+
 ## What's here
 
 ```

@@ -1,0 +1,40 @@
+/* Live memory page: compact enough to record beside Telegram and the board. Uses the memory page's tokens. */
+.live { display: flex; flex-direction: column; gap: 16px; max-width: 760px; margin: 0 auto; font-variant-numeric: tabular-nums; }
+.live-head h1 { font-size: 1.6rem; letter-spacing: -0.02em; margin: 4px 0 0; }
+
+.live-totals { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; background: var(--line); border-radius: 14px; overflow: hidden; border: 1px solid var(--line); }
+.live-totals > div { background: var(--surface); padding: 12px 14px; display: flex; flex-direction: column; }
+.live-totals span { font-size: 0.75rem; color: var(--ink-2); }
+.live-totals b { font-size: 2rem; font-weight: 700; line-height: 1.15; }
+.live-totals em { font-style: normal; font-size: 0.7rem; color: var(--ink-2); }
+.live-totals .pass b { color: #0f9960; }
+.live-totals .router b { color: var(--blue); }
+.live-totals .stop b { color: #e0433c; }
+
+.live-empty { color: var(--ink-2); font-size: 0.9rem; margin: 6px 0 0; }
+.live-worker { border: 1px solid var(--line); border-left: 4px solid #0f9960; border-radius: 10px; padding: 10px 12px; margin-top: 10px; }
+.live-worker-head { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+.live-wid { font-weight: 800; font-size: 1.05rem; }
+.live-ticket { font-weight: 600; font-size: 0.85rem; color: var(--ink-2); }
+.live-task { font-size: 0.85rem; color: var(--ink); }
+.live-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.live-chip { font-size: 0.78rem; border: 1px solid var(--line); border-radius: 99px; padding: 3px 10px; display: inline-flex; align-items: center; }
+
+.live-feed ol { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.live-feed li { display: grid; grid-template-columns: 64px 130px 1fr; gap: 10px; align-items: baseline; padding: 6px 8px; border-radius: 8px; font-size: 0.84rem; }
+.live-feed li.fresh { background: var(--blue-track); animation: live-in 0.6s ease-out; }
+@keyframes live-in { from { transform: translateY(-4px); opacity: 0.2; } to { transform: none; opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .live-feed li.fresh { animation: none; } }
+.live-feed time { color: var(--ink-2); font-size: 0.75rem; }
+.live-kind { font-size: 0.72rem; font-weight: 700; padding: 2px 8px; border-radius: 99px; text-align: center; border: 1px solid; white-space: nowrap; }
+.live-text { color: var(--ink); line-height: 1.4; }
+.k-in { color: var(--ink-2); border-color: var(--line); }
+.k-pass { color: #0f9960; border-color: #0f9960; }
+.k-code { color: var(--ink-2); border-color: var(--ink-2); }
+.k-filter { color: #b77900; border-color: #f2a600; }
+.k-router { color: var(--blue); border-color: var(--blue); }
+.k-reply { color: var(--blue); border-color: var(--blue); background: var(--blue-track); }
+.k-worker { color: #0b7a1c; border-color: #0aac23; }
+@media (prefers-color-scheme: dark) {
+  .k-filter { color: #f2a600; } .k-worker { color: #0aac23; } .live-totals .pass b { color: #0aac23; }
+}

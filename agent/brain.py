@@ -1153,6 +1153,9 @@ def _router_session(path):
     return out
 
 
+FEED_KINDS = ("event", "pass", "code", "model", "router", "reply", "worker")
+
+
 def memory_view():
     d = st.d
     folder = _transcript_dir()
@@ -1179,8 +1182,15 @@ def memory_view():
                    "workers": sorted(w.get("started", 0) for w in d["workers"].values() if w.get("started"))},
         "threads": [{"id": th["id"], "subscribers": th["subscribers"], "triggers": len(th["triggers"])}
                     for th in d["threads"].values()],
+        # For the Live page: recent decisions, newest last, and the running totals behind them.
+        "feed": [{"n": e["n"], "t": e["t"], "kind": e["kind"], "text": e["text"]}
+                 for e in d["log"] if e["kind"] in FEED_KINDS][-40:],
+        "totals": {"in": d["counts"].get("events", 0), "passed": d["counts"].get("passed_through", 0),
+                   "router": d["counts"].get("router_calls", 0),
+                   "stopped": d["counts"].get("code_drops", 0) + d["counts"].get("model_drops", 0)},
         "workers": [{"id": w["id"], "task": w.get("task", "")[:90], "status": w["status"], "ticket": w.get("ticket_id") or "",
-                     "merged": bool(w.get("merged")), "threads": w["threads"]} for w in d["workers"].values()],
+                     "merged": bool(w.get("merged")), "threads": w["threads"], "pr": w.get("pr", "")}
+                    for w in d["workers"].values()],
     }
 
 
